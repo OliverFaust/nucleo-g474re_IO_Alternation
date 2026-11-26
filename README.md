@@ -1,20 +1,20 @@
-# CSP4CMSIS Alternation Demo for NUCLEO-G474RE
+# CSP4CMSIS Input/Output Alternation Demo for NUCLEO-G474RE
 
-A demonstration of **alternation** (CSP external choice) with the CSP (Communicating Sequential Processes) library CSP4CMSIS on CMSIS-RTOS v2, on an STM32G474RE microcontroller. Two sender processes each send a numbered stream of messages over their own channel; one receiver waits on both channels at once and takes whichever message is ready, checking that every message arrives exactly once and in order. The formal CSP model is in [`Formal model/`](Formal%20model/).
+A demonstration of **alternation over input and output guards** (CSP external choice) with the CSP (Communicating Sequential Processes) library CSP4CMSIS on CMSIS-RTOS v2, on an STM32G474RE microcontroller. One Merger process waits in a single `Alternative` on four channel ends at once: it may *send* the next number to either of two Generators, or *receive* a number back from either of them, whichever is possible first. Each Generator takes a number, waits a random 100–500 ms and returns it. The formal CSP model is in [`docs/formal/`](docs/formal/).
 
 The explanations for this code are in the book; the source files deliberately contain no comments.
 
 ## Features
 - FreeRTOS with the CMSIS-RTOS v2 API (STM32CubeMX `CMSIS_V2` interface)
-- CSP4CMSIS 3.0.1, in `lib/csp4cmsis/` (unmodified; see `lib/csp4cmsis/VERSION`)
-- Alternation: `Alternative` with two input guards and `fairSelect()`
-- Rendezvous channels, 2 000 000 messages, each checked for sender id and sequence number
-- Zero heap: no FreeRTOS heap and no C library heap allocation (see [Memory](#memory))
+- CSP4CMSIS 3.2.0, in `lib/csp4cmsis/` (unmodified; see `lib/csp4cmsis/VERSION`)
+- Alternation: `Alternative` with two output guards and two input guards, and `fairSelect()`
+- Four rendezvous channels, no buffers
+- Static processes: stacks and control blocks are static, and `stdout` is unbuffered, so `printf()` does not allocate
 - Serial console output via LPUART1, the ST-LINK virtual COM port
 
 ## Hardware Requirements
 - STM32 Nucleo-G474RE board
-- USB cable for programming and serial communication
+- USB cable for power, programming and serial communication
 
 ## Software Requirements
 
@@ -25,7 +25,9 @@ Tested with:
 | STM32CubeIDE | 2.1.0 (GNU Tools for STM32 14.3.rel1) |
 | STM32CubeMX (only to regenerate code) | 6.17.0 |
 | STM32Cube FW_G4 | V1.6.3 (FreeRTOS 10.3.1) |
-| CSP4CMSIS | 3.0.1 |
+| CSP4CMSIS | 3.2.0, unreleased: branch `dev/tracing`, commit `ca2610a` |
+
+No CMSIS packs are needed: CSP4CMSIS is included as source in `lib/csp4cmsis/`, and FreeRTOS and the HAL come from the STM32CubeMX project.
 
 ## Serial Configuration
 - Baud Rate: 115200
@@ -38,7 +40,8 @@ Tested with:
 2. Open STM32CubeIDE
 3. File → Import → Existing Projects into Workspace
 4. Select this directory
-5. Build (configuration `Debug` or `Release`) and flash to your Nucleo board
+5. Build (configuration `Debug` or `Release`) and flash to your Nucleo board (Run → Debug As → STM32 C/C++ Application, or Run As)
+6. Open a terminal on the ST-LINK virtual COM port (for example `/dev/ttyACM0` on Linux, a `COM` port on Windows) at 115200 8N1 and press the black reset button B2
 
 The CSP4CMSIS settings are already in the project (G++ compiler, Debug and Release): include path `../lib/csp4cmsis/inc`, and the two defines `CSP4CMSIS_MAX_SYSCALL_INTERRUPT_PRIORITY=5` and `CSP4CMSIS_DEVICE_HEADER="stm32g4xx.h"`; CSP4CMSIS allocates its RTOS objects statically by default and finds FreeRTOS from `FreeRTOS.h` (explained in the [CSP4CMSIS STM32CubeIDE guide](https://github.com/OliverFaust/CSP4CMSIS/blob/main/Documentation/CSP4CMSIS_STM32CubeIDE.md)).
 
@@ -47,26 +50,52 @@ The CSP4CMSIS settings are already in the project (G++ compiler, Debug and Relea
 ## Project Structure
 - `Core/` - `main.c` (CubeMX), `application.cpp` (the example)
 - `Drivers/` - STM32 HAL, CMSIS and BSP drivers
-- `Formal model/` - CSP-M model of the network
-- `lib/csp4cmsis/` - CSP4CMSIS 3.0.1
+- `docs/formal/` - CSP-M model of the network, with ProB results
+- `lib/csp4cmsis/` - CSP4CMSIS 3.2.0
 - `Middlewares/` - FreeRTOS middleware
-- `csp4cmsis_map_report.py` - shows how much FLASH and RAM CSP4CMSIS takes (from the linker map file)
+
+## The Process Network
+
+```text
+                 merger2Generator1        +------------+
+          +------------------------------>|            |
+          |                               | Generator1 |
+          |   +---------------------------|            |
+          |   |    generator2Merger1      +------------+
+       +--+---v--+
+       | Merger  |
+       +--+---^--+
+          |   |    generator2Merger2      +------------+
+          |   +---------------------------|            |
+          |                               | Generator2 |
+          +------------------------------>|            |
+                 merger2Generator2        +------------+
+```
+
+| Channel | Type | From → To |
+|---|---|---|
+| `merger2Generator1` | `Channel<uint32_t>` | Merger → Generator1 |
+| `merger2Generator2` | `Channel<uint32_t>` | Merger → Generator2 |
+| `generator2Merger1` | `Channel<uint32_t>` | Generator1 → Merger |
+| `generator2Merger2` | `Channel<uint32_t>` | Generator2 → Merger |
+
+All four are rendezvous channels (capacity 0): a send completes only when the receiver takes the value.
 
 ## How It Works
 
-1. **Channels**: `chan_A` and `chan_B` are `Channel<Message>`: rendezvous channels (capacity 0). A send blocks until the receiver takes the message, and vice versa.
-2. **Senders**: Sender 1 sends `{1, 0}`, `{1, 1}`, … on `chan_A`, Sender 2 sends `{2, 0}`, `{2, 1}`, … on `chan_B`, 1 000 000 messages each.
-3. **Receiver – alternation**: `Alternative alt(inA | msgA, inB | msgB);` is an external choice over two *input guards*. Each call of `alt.fairSelect()`:
-   - waits until at least one guard is ready (a sender is offering a message);
-   - selects **exactly one** ready guard and transfers **its** message into `msgA` or `msgB` before returning; the other sender keeps waiting, its message untouched;
-   - returns the index of the selected guard (0 = `chan_A`, 1 = `chan_B`);
-   - is **fair**: the guards are checked starting after the one selected last time, so when both senders are ready they are served alternately and neither can starve the other (`priSelect()` would always check in the order the guards were given).
-4. The Receiver checks every message (sender id, next sequence number), prints progress every 10 000 messages, reports each sender once all its 1 000 000 messages have arrived, and finally prints `SUCCESS: 2000000 messages verified heap-free.` (or a `DATA ERROR` line). The Senders print nothing.
-5. **Start-up**: `main.c` calls `csp_app_main_init()`, which creates the `MainApp` thread (static stack). `MainApp` starts the three processes with `Run(InParallel(sA, sB, r1), ExecutionMode::StaticNetwork, osPriorityLow)`; `Run()` returns at once, and `MainApp` ends. `MainApp` runs at a higher priority (`osPriorityBelowNormal`), so the processes first run after it has ended.
+1. **Generators**: each Generator repeats: read a number from its input channel, wait `100 + random() % 401` ms (a xorshift generator, a different seed for each Generator), and send the same number back. A Generator holds at most one number at a time.
+2. **Merger – alternation over input and output guards**: `Alternative alt(toG1 | n, toG2 | n, fromG1 | value, fromG2 | value);` Guards 0 and 1 are *output guards*: they offer the counter `n` to Generator1 or Generator2. Guards 2 and 3 are *input guards*: they accept a returned number into `value`. Each call of `alt.fairSelect()`:
+   - waits until at least one guard can complete (a Generator is ready to read, or ready to send);
+   - completes **exactly one** rendezvous: it either sends `n` to one Generator, or receives `value` from one, never both, and the other guards are left untouched;
+   - returns the index of that guard, and is **fair**: the guards are checked starting after the one selected last time.
+3. The Merger prints one line per selection: `G1 <- n` or `G2 <- n` after sending `n` (and then increments `n`), `G1 -> v` or `G2 -> v` after receiving `v`.
+4. **Start-up**: `main.c` calls `csp_app_main_init()`, which creates the `MainApp` thread (static 1.5 KB stack). `MainApp` starts the three processes with `Run(InParallel(merger, generator1, generator2), ExecutionMode::StaticNetwork, osPriorityLow)` and exits. `MainApp` runs at a higher priority (`osPriorityBelowNormal`), so the processes first run after it has exited. The Merger has a 2 KB stack, each Generator 1 KB.
 
-CSP4CMSIS 2.0 implements the alternation with a one-winner protocol: every wakeup is re-checked, so a guard is only selected together with its own data, and no message is lost or delivered twice. Rules: at most one process may wait in an `Alternative` on each end of a channel (here: only the Receiver, on the reading ends); channel element types must be trivially copyable (`Message` is two `int`s).
+An output guard is what makes this example different from a plain input alternation: the Merger does not have to decide in advance whether to hand out the next number or to collect a result. It offers both, and the first Generator that is ready decides. A Generator that is still waiting cannot be given a second number: it is not ready to read.
 
 ## Example Console Output
+
+The first lines of a run on the board:
 
 ```text
 Welcome to STM32 world !
@@ -74,27 +103,42 @@ Welcome to STM32 world !
 === STM32 FreeRTOS + CSP4CMSIS bootstrap ===
 
 --- Launching CSP Static Network (Zero-Heap) ---
-*** MainApp_Task: network started. Terminating. ***
-[Receiver] Task running.
-[Receiver] Verified 10000 messages...
-[Receiver] Verified 20000 messages...
+G1 <- 0
+G2 <- 1
+G1 -> 0
+G1 <- 2
+G2 -> 1
+G2 <- 3
+G1 -> 2
+G1 <- 4
+G2 -> 3
+G2 <- 5
+G1 -> 4
+G1 <- 6
+G1 -> 6
+G1 <- 7
+G2 -> 5
 ...
-[Receiver] Verified 1990000 messages...
-[Receiver] Sender 1: all 1000000 messages received
-[Receiver] Sender 2: all 1000000 messages received
-[Receiver] Verified 2000000 messages...
-[Receiver] SUCCESS: 2000000 messages verified heap-free.
 ```
 
-**The console has one owner:** it is a shared resource, and the BSP's console driver (`__io_putchar()`) silently drops the characters of a second thread that prints while the UART is busy, so only the Receiver prints while the network runs (MainApp prints before the processes start, at a higher priority).
+**Why the numbers come back out of order:** the numbers are handed out in order (0, 1, 2, …), each to whichever Generator is free, but each Generator waits its own random time before returning its number. Above, Generator2 takes 5 and draws a long delay; meanwhile Generator1 returns 4, takes 6, returns 6 and takes 7, and only then does 5 arrive. Each Generator returns its own numbers in the order it received them; only the interleaving of the two streams varies. With two Generators, at most two numbers are out at any time.
 
-## Memory
+**The console has one owner:** it is a shared resource, and the BSP's console driver (`__io_putchar()`) silently drops the characters of a second thread that prints while the UART is busy, so only the Merger prints while the network runs (MainApp prints before the processes start, at a higher priority).
 
-Measured on the board (Debug and Release):
+## Formal Model
 
-- **FreeRTOS heap: not used.** `pvPortMalloc()` is never called (0 allocations). The three processes, `MainApp`, and FreeRTOS's idle and timer tasks all have static stacks and control blocks; the rendezvous channels need no RTOS objects. The FreeRTOS heap (`configTOTAL_HEAP_SIZE`) is therefore set to only 1 KB.
-- **C library heap: not used.** `main.c` (USER CODE 2) makes `stdout` unbuffered with `setvbuf(stdout, NULL, _IONBF, 0)`; otherwise newlib's `printf()` would `malloc()` a 1 KB `stdout` buffer on first use (measured: 1032 B). With it, `_sbrk()` is never called.
-- So the program allocates no heap memory at all: the "(Zero-Heap)" in the start-up banner is literal.
+[`docs/formal/io_alternation.csp`](docs/formal/io_alternation.csp) models the network in CSP-M, with the counter taken modulo `N = 4`. The Merger is an external choice over `m2g.g!n` (the output guards) and `g2m.g?x` (the input guards); the Generators' delay is a hidden event `wait.g`. The results of ProB 1.16.1 are at the end of the file:
+
+| # | Assertion | Meaning | Result |
+|---|---|---|---|
+| 1 | `SYSTEM :[deadlock free [F]]` | the network never gets stuck | PASS |
+| 2 | `SYSTEM :[divergence free]` | no endless internal activity | PASS |
+| 3 | `COUNT(0) [T= …]` | numbers are handed out as 0, 1, 2, … | PASS |
+| 4 | `PAIR(G1) [T= …]` | Generator1 returns each number it was given, before taking the next | PASS |
+| 5 | `PAIR(G2) [T= …]` | the same for Generator2 | PASS |
+| 6 | `ORDERED(0) [T= …]` | all numbers come back in order | **FAIL**, on purpose |
+
+Assertion 6 is expected to fail: ProB's counterexample is `out.G1.0, out.G1.2`, where 2 returns before 1, the same out-of-order return as on the console. The model shows that this is a property of the design, not a fault of the implementation.
 
 ## License and Declaration
 
