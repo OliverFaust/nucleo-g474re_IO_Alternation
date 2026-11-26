@@ -2,7 +2,6 @@
  * application.h
  *
  *  Created on: Jan 6, 2026
- *      Author: of6
  */
 
 #ifndef INC_APPLICATION_H_
