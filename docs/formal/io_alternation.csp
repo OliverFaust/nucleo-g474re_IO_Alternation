@@ -1,0 +1,41 @@
+N = 4
+Val = {0..N-1}
+datatype Gen = G1 | G2
+channel m2g : Gen.Val
+channel g2m : Gen.Val
+channel wait : Gen
+channel out : Gen.Val
+
+GENERATOR(g) = m2g.g?x -> wait.g -> g2m.g!x -> GENERATOR(g)
+
+MERGER(n) =
+     ([] g : Gen @ m2g.g!n -> MERGER((n + 1) % N))
+  [] ([] g : Gen @ g2m.g?x -> out.g!x -> MERGER(n))
+
+GENERATORS = ||| g : Gen @ GENERATOR(g)
+
+SYSTEM = (MERGER(0) [| {| m2g, g2m |} |] GENERATORS) \ {| wait |}
+
+COUNT(n) = m2g?g!n -> COUNT((n + 1) % N)
+PAIR(g) = m2g.g?x -> out.g!x -> PAIR(g)
+ORDERED(n) = out?g!n -> ORDERED((n + 1) % N)
+
+assert SYSTEM :[deadlock free [F]]
+assert SYSTEM :[divergence free]
+assert COUNT(0) [T= SYSTEM \ diff(Events, {| m2g |})
+assert PAIR(G1) [T= SYSTEM \ diff(Events, {| m2g.G1, out.G1 |})
+assert PAIR(G2) [T= SYSTEM \ diff(Events, {| m2g.G2, out.G2 |})
+assert ORDERED(0) [T= SYSTEM \ diff(Events, {| out |})
+
+-- =============================================================================
+-- RESULTS (ProB 1.16.1-final 716929f, 2026-11-26; each assertion checked alone
+-- with probcli io_alternation.csp -csp_assertion '<assertion>' -coverage, one
+-- at a time; states = ProB coverage STATES, ms = csp_assertion_check runtime)
+--  #  assertion                                            expected  ProB  states     ms   note
+--  1  SYSTEM :[deadlock free [F]]                          PASS      PASS     326    174
+--  2  SYSTEM :[divergence free]                            PASS      PASS     326    163
+--  3  COUNT(0) [T= SYSTEM \ diff(Events, {| m2g |})        PASS      PASS     331    195
+--  4  PAIR(G1) [T= SYSTEM \ diff(Events, {| m2g.G1, out.G1 PASS      PASS     332    201
+--  5  PAIR(G2) [T= SYSTEM \ diff(Events, {| m2g.G2, out.G2 PASS      PASS     332    204
+--  6  ORDERED(0) [T= SYSTEM \ diff(Events, {| out |})      FAIL      FAIL      50    139   out.G1.0, out.G1.2, then ORDERED(1) offers only out.G1.1, out.G2.1
+-- =============================================================================
