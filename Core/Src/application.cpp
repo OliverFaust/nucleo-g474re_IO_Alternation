@@ -6,93 +6,59 @@
 
 #include <cstdio>
 
-#define TOTAL_MESSAGES_PER_SENDER 1000000
-#define CHECK_INTERVAL 10000
-#define MAX_TOTAL_MESSAGES (TOTAL_MESSAGES_PER_SENDER * 2)
-
 using namespace csp;
 
-struct Message {
-  int source_id;
-  int sequence_num;
-};
+class Generator : public CSProcessStatic<256> {
+  Chanin<uint32_t> in;
+  Chanout<uint32_t> out;
+  uint32_t state;
 
-class Sender : public CSProcessStatic<256> {
-  Chanout<Message> out;
-  int id;
+  uint32_t random() {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+  }
 
  public:
-  Sender(Chanout<Message> w, int sender_id) : out(w), id(sender_id) {}
+  Generator(Chanin<uint32_t> r, Chanout<uint32_t> w, uint32_t seed) : in(r), out(w), state(seed) {}
 
   void run() override {
-    for (int i = 0; i < TOTAL_MESSAGES_PER_SENDER; ++i) {
-      Message msg = {id, i};
-      out << msg;
-    }
+    uint32_t value = 0;
     while (true) {
-      SleepFor(Forever);
+      in >> value;
+      osDelay(100 + random() % 401);
+      out << value;
     }
   }
 };
 
-class Receiver : public CSProcessStatic<512> {
-  Chanin<Message> inA;
-  Chanin<Message> inB;
+class Merger : public CSProcessStatic<512> {
+  Chanout<uint32_t> toG1;
+  Chanout<uint32_t> toG2;
+  Chanin<uint32_t> fromG1;
+  Chanin<uint32_t> fromG2;
 
  public:
-  Receiver(Chanin<Message> rA, Chanin<Message> rB) : inA(rA), inB(rB) {}
+  Merger(Chanout<uint32_t> w1, Chanout<uint32_t> w2, Chanin<uint32_t> r1, Chanin<uint32_t> r2)
+      : toG1(w1), toG2(w2), fromG1(r1), fromG2(r2) {}
 
   void run() override {
-    SleepFor(Milliseconds(10));
-    printf("[Receiver] Task running.\r\n");
-
-    Message msgA, msgB;
-    int count = 0;
-    int next_seqA = 0;
-    int next_seqB = 0;
-    bool error_found = false;
-
-    Alternative alt(inA | msgA, inB | msgB);
-
-    while (count < MAX_TOTAL_MESSAGES) {
-      int selected = alt.fairSelect();
-
-      if (selected == 0) {
-        if (msgA.source_id != 1 || msgA.sequence_num != next_seqA) {
-          printf("!! DATA ERROR Chan A: Expected ID 1 Seq %d, Got ID %d Seq %d\r\n",
-                 next_seqA, msgA.source_id, msgA.sequence_num);
-          error_found = true;
-        }
-        next_seqA++;
-        if (next_seqA == TOTAL_MESSAGES_PER_SENDER) {
-          printf("[Receiver] Sender 1: all %d messages received\r\n", next_seqA);
-        }
-      } else if (selected == 1) {
-        if (msgB.source_id != 2 || msgB.sequence_num != next_seqB) {
-          printf("!! DATA ERROR Chan B: Expected ID 2 Seq %d, Got ID %d Seq %d\r\n",
-                 next_seqB, msgB.source_id, msgB.sequence_num);
-          error_found = true;
-        }
-        next_seqB++;
-        if (next_seqB == TOTAL_MESSAGES_PER_SENDER) {
-          printf("[Receiver] Sender 2: all %d messages received\r\n", next_seqB);
-        }
-      }
-
-      count++;
-      if (count % CHECK_INTERVAL == 0) {
-        printf("[Receiver] Verified %d messages...\r\n", count);
-        if (error_found) break;
-      }
-    }
-
-    if (!error_found) {
-      printf("[Receiver] SUCCESS: %d messages verified heap-free.\r\n", count);
-    } else {
-      printf("[Receiver] DATA ERROR: verification stopped after %d messages.\r\n", count);
-    }
+    uint32_t n = 0, value = 0;
+    Alternative alt(toG1 | n, toG2 | n, fromG1 | value, fromG2 | value);
     while (true) {
-      SleepFor(Forever);
+      int selected = alt.fairSelect();
+      if (selected == 0) {
+        printf("G1 <- %lu\r\n", n);
+        ++n;
+      } else if (selected == 1) {
+        printf("G2 <- %lu\r\n", n);
+        ++n;
+      } else if (selected == 2) {
+        printf("G1 -> %lu\r\n", value);
+      } else if (selected == 3) {
+        printf("G2 -> %lu\r\n", value);
+      }
     }
   }
 };
@@ -108,15 +74,17 @@ void MainApp_Task(void* argument) {
   osDelay(10);
   printf("\r\n--- Launching CSP Static Network (Zero-Heap) ---\r\n");
 
-  static Channel<Message> chan_A;
-  static Channel<Message> chan_B;
+  static Channel<uint32_t> merger2Generator1;
+  static Channel<uint32_t> merger2Generator2;
+  static Channel<uint32_t> generator2Merger1;
+  static Channel<uint32_t> generator2Merger2;
 
-  static Sender sA(chan_A.writer(), 1);
-  static Sender sB(chan_B.writer(), 2);
-  static Receiver r1(chan_A.reader(), chan_B.reader());
+  static Generator generator1(merger2Generator1.reader(), generator2Merger1.writer(), 0x12345678u);
+  static Generator generator2(merger2Generator2.reader(), generator2Merger2.writer(), 0x9E3779B9u);
+  static Merger merger(merger2Generator1.writer(), merger2Generator2.writer(),
+                       generator2Merger1.reader(), generator2Merger2.reader());
 
-  Run(InParallel(sA, sB, r1), ExecutionMode::StaticNetwork, NETWORK_PRIORITY);
-  printf("*** MainApp_Task: network started. Terminating. ***\r\n");
+  Run(InParallel(merger, generator1, generator2), ExecutionMode::StaticNetwork, NETWORK_PRIORITY);
   osThreadExit();
 }
 
