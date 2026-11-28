@@ -25,6 +25,8 @@ trace_out/
 
 # CubeIDE generated
 *.launch
+# except the shared attach-only launch for Method 1 (README, Tracing)
+!/Debug-Trace (attach, dump).launch
 # Rewritten by CubeIDE on every import (machine-specific env-hash); recreated automatically
 .settings/language.settings.xml
 
@@ -32,3 +34,6 @@ trace_out/
 .DS_Store
 Thumbs.db
 
+
+# Python
+__pycache__/

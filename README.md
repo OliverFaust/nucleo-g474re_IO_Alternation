@@ -53,6 +53,7 @@ The CSP4CMSIS settings are already in the project (G++ compiler, Debug and Relea
 - `docs/formal/` - CSP-M model of the network, with ProB results
 - `lib/csp4cmsis/` - CSP4CMSIS 3.2.0
 - `Middlewares/` - FreeRTOS middleware
+- `tools/capture.py` - trace capture (see Tracing); `tools/trace/` and `trace/` - CSP4CMSIS's trace decoder, unmodified
 
 ## The Process Network
 
@@ -139,6 +140,118 @@ G2 -> 5
 | 6 | `ORDERED(0) [T= …]` | all numbers come back in order | **FAIL**, on purpose |
 
 Assertion 6 is expected to fail: ProB's counterexample is `out.G1.0, out.G1.2`, where 2 returns before 1, the same out-of-order return as on the console. The model shows that this is a property of the design, not a fault of the implementation.
+
+## Tracing
+
+A third build configuration, **Debug-Trace**, records what the process network does while it runs, and shows it as a timeline in [Perfetto](https://ui.perfetto.dev). `Debug` and `Release` are not affected, and `application.cpp` is the same in all three.
+
+### What is recorded
+
+CSP4CMSIS's trace hooks (`CSP4CMSIS_TRACE`) write an event for each rendezvous, each ALT guard offered and selected, each wait and resume of a process, and FreeRTOS adds every thread switch. Each event is a 16-byte record in a RAM ring (`CSP4CMSIS_TRACE_BACKEND_RING`): a time stamp from the cycle counter (`DWT->CYCCNT`, 170 MHz), the event, a sequence number and two values (object addresses, a guard index). **No channel data is recorded**: the trace shows that the Merger sent to Generator1, not which number.
+
+| | |
+|---|---|
+| Ring | `csp_trace_ring`, 4096 records + 32-byte header = 65568 bytes of RAM, after `.bss` (`csp_trace.ld`), not touched by flashing; cleared at every start |
+| When full | the oldest records are overwritten; this example writes about 220 records/s, so the ring holds the last ~18 s |
+| Heartbeat | one record per second from the tick hook, so the 32-bit cycle counter can be unwrapped |
+| Cost | +2.6 KB flash, +64 KB RAM against Debug |
+| Files | `csp_trace_board.c`, `csp_trace_device.h`, `csp_trace.ld`, the `USER CODE Defines` section of `FreeRTOSConfig.h`, and the defines of Debug-Trace in `.cproject` |
+
+### Build Debug-Trace
+
+In STM32CubeIDE: **Project → Build Configurations → Set Active → Debug-Trace**, then **Project → Build Project**. The result is `Debug-Trace/nucleo-g474re_IO_Alternation.elf`. Put it on the board with `python3 tools/capture.py --flash` (Method 2), or with STM32CubeProgrammer:
+
+```bash
+STM32_Programmer_CLI -c port=SWD mode=UR -w Debug-Trace/nucleo-g474re_IO_Alternation.elf -v -rst
+```
+
+The board then runs Debug-Trace as usual (the same console output) and fills the ring. Both methods below read the ring from the running board over the ST-LINK: the core is halted for the copy, then runs on.
+
+### Method 1: by hand with GDB
+
+The tools are in STM32CubeIDE's `plugins/` folder (on Linux, for example `~/st/stm32cubeide_2.1.0/plugins`): `ST-LINK_gdbserver` in `*stlink-gdb-server*/tools/bin`, `arm-none-eabi-gdb` in `*gnu-tools-for-stm32*/tools/bin`, and `STM32_Programmer_CLI`, which the GDB server needs, in `*cubeprogrammer*/tools/bin`. `python3 tools/capture.py --help` does not need the board; run `python3 tools/capture.py` without a board and it prints the paths it found before it stops.
+
+1. In a first terminal, start the GDB server in **attach** mode (`-g`: no download, no reset; the board keeps running):
+   ```bash
+   ST-LINK_gdbserver -p 61234 -l 1 -d -g -cp <plugins>/<...cubeprogrammer...>/tools/bin
+   ```
+   Wait for `Waiting for debugger connection...`.
+2. In a second terminal, in the project folder:
+   ```bash
+   mkdir -p trace_out
+   arm-none-eabi-gdb Debug-Trace/nucleo-g474re_IO_Alternation.elf
+   ```
+3. In GDB:
+   ```text
+   (gdb) target remote localhost:61234
+   (gdb) print &csp_trace_ring
+   (gdb) dump binary memory trace_out/ring.bin &csp_trace_ring ((char *)&csp_trace_ring) + sizeof(csp_trace_ring)
+   (gdb) detach
+   (gdb) quit
+   ```
+   `target remote` halts the core: the console stops printing. `print` must show an address `0x2000....` and `<csp_trace_ring>`; `No symbol "csp_trace_ring"` means GDB was started with the Debug ELF. `detach` lets the board run on. `trace_out/ring.bin` must be 65568 bytes.
+4. Stop the GDB server with Ctrl+C, then decode (below).
+
+**In STM32CubeIDE** the same is the shared launch configuration **Debug-Trace (attach, dump)** (the file `Debug-Trace (attach, dump).launch` in the project): **Run → Debug Configurations… → STM32 C/C++ Application → Debug-Trace (attach, dump) → Debug**. It uses `Debug-Trace/nucleo-g474re_IO_Alternation.elf`, does not build, download or reset, and halts the core where it is. Then type the `print` and `dump` commands of step 3 in the **Debugger Console**, with an absolute path for the dump (`/home/<you>/trace_out/ring.bin`; GDB does not create folders), and end the session with **Disconnect**. Do not use **Run → Debug As** or the debug button for this: they start a launch that downloads the active configuration and resets the board, and the reset clears the ring.
+
+### Method 2: tools/capture.py
+
+```bash
+python3 tools/capture.py --flash --seconds 10
+```
+
+flashes Debug-Trace, lets it run 10 s, then does the steps of Method 1 (GDB server in attach mode, GDB in batch mode: halt, dump, detach) and the decoding below, into `trace_out/`. Without `--flash` it reads the board as it is; without `--seconds` it halts at once. It uses only Python 3's standard library. It finds the tools from `--cubeide PATH`, the environment variable `CUBEIDE`, or the usual install folders, prints the paths it chose, and stops if it finds more than one STM32CubeIDE:
+
+```bash
+python3 tools/capture.py --cubeide ~/st/stm32cubeide_2.1.0 --seconds 10
+```
+
+`--serial SN` chooses the ST-LINK if more than one is connected, `--out DIR` another output folder; `--help` lists everything. Only one debugger can use the ST-LINK: end any STM32CubeIDE debug session first. A serial terminal on the virtual COM port can stay open.
+
+### Decoding (both methods)
+
+`capture.py` runs these itself. After Method 1, run them by hand (`--nm` is `arm-none-eabi-nm` from the same `tools/bin` as GDB, unless it is on the `PATH`):
+
+```bash
+python3 tools/trace/ring2log.py trace_out/ring.bin -o trace_out/events.log --report trace_out/ring_report.txt
+python3 tools/trace/decode.py -a Debug-Trace/nucleo-g474re_IO_Alternation.elf -I trace/FreeRTOS_ring.scvd \
+    --no-eventlist --nm <path>/arm-none-eabi-nm trace_out/events.log -o trace_out/events.csv \
+    --summary trace_out/summary.txt --checks trace_out/checks.json --stable trace_out/stable.csv \
+    --perfetto trace_out/trace.json
+```
+
+**Check the ring report** (`trace_out/ring_report.txt`) first:
+
+```text
+records kept: 2251 (write index 0..2250); overwritten 0; dropped 0; torn 0; orphan continuation records 0
+```
+
+`torn 0`: no record was half-written when the core was halted; `orphan ... 0`: no multi-record event was cut by the ring's wrap; `overwritten` > 0 only means the ring was full. `--no-eventlist` is the normal path: `decode.py` reads the records itself; Arm's `eventlist` (CMSIS-Toolbox) is optional (`capture.py` uses it if it is on the `PATH` or `EVENTLIST` names it).
+
+### Looking at it in Perfetto
+
+Open <https://ui.perfetto.dev> in Chrome and drag `trace_out/trace.json` onto it (**Open trace file**). Perfetto runs in the browser and does not upload the file; **do not use its Share button**, which does.
+
+- **One process per thread.** The three CSP processes all report CSP4CMSIS's default name `csp_task`, so the decoder adds the channels each one used: `csp_task — ALT in: …generator2Merger1, …generator2Merger2; out: …merger2Generator1, …merger2Generator2` is the Merger, `csp_task — in: …merger2Generator1; out: …generator2Merger1` is Generator1, and the same with `2` is Generator2. `mainAppControlBlock`, `Timer_TCB.1` and `Idle_TCB.3` are MainApp, the timer task and the idle task. Each has a **running** track (the thread has the CPU) and a **waiting** track (blocked on a channel or a delay).
+- **Rendezvous as linked slices.** Each completed rendezvous is a short slice `rendezvous <channel>` on the **events** track of the writer and of the reader, joined by a flow arrow from writer to reader.
+- **ALT selections as instants.** Each `fairSelect()` that returns is an `AltSelected` instant on the Merger's **events** track; its argument `guard=` is the index that `fairSelect()` returned (0: sent to Generator1, 1: sent to Generator2, 2: received from Generator1, 3: received from Generator2), so there is one instant for each console line, just after the rendezvous it completed.
+
+### Conformance and proof (optional)
+
+```bash
+python3 tools/capture.py --seconds 10 --prove
+```
+
+also runs `tools/trace/csp_trace.py`: it cuts the decoded trace into the parts that the library's own CSP models describe (rendezvous channels, the Alternative), checks that each recorded part is a trace of its model, checks the stable points, and checks that deliberately broken copies of the trace (`--mutate`) are rejected. The models are in `tools/trace/formal/` (CSP4CMSIS's `docs/formal`, not this example's `docs/formal/io_alternation.csp`); the results go to `trace_out/conf/`. If `PROBCLI` names ProB's `probcli`, it then proves these checks with ProB (`csp_trace.py --prove`). By hand:
+
+```bash
+python3 tools/trace/csp_trace.py trace_out/events.csv --stable trace_out/stable.csv --out trace_out/conf --mutate --models tools/trace/formal
+PROBCLI=/path/to/probcli python3 tools/trace/csp_trace.py --prove trace_out/conf --models tools/trace/formal
+```
+
+### What was tested
+
+On this board (NUCLEO-G474RE, on-board ST-LINK), Ubuntu Linux, STM32CubeIDE 2.1.0, Python 3: the Debug-Trace build, Method 1 in a terminal, `capture.py` with `--flash --seconds 10 --prove`, and ProB 1.16.1. **Not tested:** Windows and macOS (`capture.py` is written for them but has not been run there, and `csp_trace.py` uses the Unix-only `resource` module), the STM32CubeIDE launch configuration in the GUI, and other STM32CubeIDE versions.
 
 ## License and Declaration
 
