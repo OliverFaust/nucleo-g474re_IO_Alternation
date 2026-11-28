@@ -1,7 +1,11 @@
 # Build directories
 Debug/
+Debug-Trace/
 Release/
 build/
+
+# Trace captures (tools/capture.py)
+trace_out/
 
 # IDE files
 #.project
