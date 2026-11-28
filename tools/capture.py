@@ -4,21 +4,25 @@
     python3 tools/capture.py [--flash] [--seconds N] [--prove] [options]
 
 Steps:
-  1. --flash: write the Debug-Trace ELF with STM32_Programmer_CLI (verify,
+  1. Check the board: list the connected ST-LINKs (more than one needs
+     --serial), connect with STM32_Programmer_CLI in hot-plug mode (no
+     reset, no halt) and read the device ID; stop unless it is --device-id
+     (default 0x469, STM32G47x/G48x).
+  2. --flash: write the Debug-Trace ELF with STM32_Programmer_CLI (verify,
      then reset: the program starts and the ring is cleared).
-  2. Start ST-LINK_gdbserver in attach mode (-g): no download, no reset.
-  3. Wait --seconds N (default 0) while the board runs undisturbed.
-  4. arm-none-eabi-gdb in batch mode, with a generated command file:
+  3. Start ST-LINK_gdbserver in attach mode (-g): no download, no reset.
+  4. Wait --seconds N (default 0) while the board runs undisturbed.
+  5. arm-none-eabi-gdb in batch mode, with a generated command file:
      target remote (connecting halts the core), dump csp_trace_ring to
      ring.bin, print its header, detach (the core runs on).
-  5. Stop the GDB server.
-  6. tools/trace/ring2log.py and tools/trace/decode.py: events.log,
+  6. Stop the GDB server.
+  7. tools/trace/ring2log.py and tools/trace/decode.py: events.log,
      ring_report.txt, events.csv, summary.txt, checks.json, stable.csv and
      trace.json (open it at https://ui.perfetto.dev). decode.py uses
      eventlist if it is found (--eventlist, EVENTLIST, PATH), else
      --no-eventlist.
-  7. Print the ring report (written, overwritten, dropped, torn, orphans).
-  8. --prove: tools/trace/csp_trace.py (conformance against the library's
+  8. Print the ring report (written, overwritten, dropped, torn, orphans).
+  9. --prove: tools/trace/csp_trace.py (conformance against the library's
      models in tools/trace/formal) into conf/, then, if PROBCLI names
      probcli, csp_trace.py --prove conf.
 
@@ -129,6 +133,44 @@ def ring_symbol(nm, elf):
     return None
 
 
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+
+
+def stlinks(programmer):
+    """[(serial number, board name)] of the connected ST-LINKs (STM32_Programmer_CLI -l st)."""
+    out = ANSI.sub('', subprocess.run([str(programmer), '-l', 'st'], capture_output=True, text=True).stdout)
+    probes, sn = [], None
+    for line in out.split('=====  UART Interface')[0].splitlines():   # the probe list, not the serial ports
+        m = re.match(r'\s*ST-LINK SN\s*:\s*(\w+)', line)
+        if m:
+            sn = m.group(1)
+            probes.append([sn, '?'])
+        m = re.match(r'\s*Board Name\s*:\s*(.+)', line)
+        if m and probes:
+            probes[-1][1] = m.group(1).strip()
+    return [tuple(p) for p in probes]
+
+
+def board_check(programmer, serial, expected, log):
+    """Connect in hot-plug mode (no reset, no halt), read the device ID; stop unless it is expected."""
+    cmd = [programmer, '-c', 'port=SWD', 'mode=HOTPLUG', 'sn=' + serial]
+    p = run(cmd, capture_output=True, text=True)
+    text = ANSI.sub('', p.stdout + p.stderr)
+    log.write_text(text)
+    m = re.search(r'Device ID\s*:\s*(0x[0-9a-fA-F]+)', text)
+    if not m:
+        fail('could not read the device ID over ST-LINK %s (board connected and powered?), see %s' % (serial, log))
+    found = int(m.group(1), 16)
+    name = re.search(r'Device name\s*:\s*(.+)', text)
+    board = re.search(r'Board\s*:\s*(.+)', text)
+    desc = '%s, board %s' % (name.group(1).strip() if name else '?', board.group(1).strip() if board else '?')
+    if found != expected:
+        fail('wrong target on ST-LINK %s: device ID 0x%03x (%s), expected 0x%03x; nothing was written. '
+             'Connect the right board, choose it with --serial, or give --device-id for another board.'
+             % (serial, found, desc, expected))
+    print('   device ID 0x%03x (%s) on ST-LINK %s: as expected' % (found, desc, serial))
+
+
 class Server:
     """ST-LINK_gdbserver in attach mode; its output is collected by a thread."""
     READY = 'Waiting for debugger connection'
@@ -196,7 +238,9 @@ def main():
     ap.add_argument('--flash', action='store_true', help='write the ELF to the board first (verify, reset)')
     ap.add_argument('--seconds', type=float, default=0, help='let the board run N s before halting it (default 0)')
     ap.add_argument('--port', type=int, default=61234, help='GDB server port (default 61234)')
-    ap.add_argument('--serial', help='ST-LINK serial number, if more than one is connected')
+    ap.add_argument('--serial', help='ST-LINK serial number (required if more than one is connected)')
+    ap.add_argument('--device-id', type=lambda s: int(s, 0), default=0x469,
+                    help='expected device ID of the target (default 0x469: STM32G47x/G48x)')
     ap.add_argument('--eventlist', help='eventlist executable (default: EVENTLIST, else PATH; none: --no-eventlist)')
     ap.add_argument('--prove', action='store_true',
                     help='also run csp_trace.py (conformance) and, if PROBCLI is set, csp_trace.py --prove')
@@ -234,9 +278,24 @@ def main():
               'stable.csv', 'trace.json'):
         (out / f).unlink(missing_ok=True)
 
+    say('board')
+    probes = stlinks(programmer)
+    listing = '\n  '.join('%s (%s)' % p for p in probes)
+    if not probes:
+        fail('no ST-LINK connected')
+    if a.serial:
+        if a.serial not in [sn for sn, _ in probes]:
+            fail('ST-LINK %s is not connected; connected:\n  %s' % (a.serial, listing))
+        serial = a.serial
+    elif len(probes) > 1:
+        fail('more than one ST-LINK connected; choose one with --serial SN:\n  ' + listing)
+    else:
+        serial = probes[0][0]
+    board_check(programmer, serial, a.device_id, out / 'connect.log')
+
     if a.flash:
         say('flash')
-        conn = ['-c', 'port=SWD', 'mode=UR'] + (['sn=' + a.serial] if a.serial else [])
+        conn = ['-c', 'port=SWD', 'mode=UR', 'sn=' + serial]
         p = run([programmer] + conn + ['-w', elf, '-v', '-rst'], capture_output=True, text=True)
         (out / 'flash.log').write_text(p.stdout + p.stderr)
         if p.returncode != 0 or 'Download verified successfully' not in p.stdout:
@@ -244,7 +303,7 @@ def main():
         print('   verified and reset (log: %s)' % (out / 'flash.log'))
 
     say('GDB server (attach mode: no download, no reset)')
-    server = Server(gdbserver, a.port, programmer.parent, a.serial, out / 'gdbserver.log')
+    server = Server(gdbserver, a.port, programmer.parent, serial, out / 'gdbserver.log')
     try:
         if not server.ready.wait(15):
             fail('the GDB server did not start (board connected? another debug session or serial '
