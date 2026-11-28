@@ -1,0 +1,7 @@
+CSP4CMSIS 3.2.0 (csp_version.h), untagged
+https://github.com/OliverFaust/CSP4CMSIS, branch dev/tracing, commit ca2610a712353e0ab2d5194be92be8591b4c5480, unmodified:
+  tools/trace/{ring2log,decode,scvd_eval,conformance,csp_trace}.py  -> tools/trace/
+  docs/formal/{alt_one_winner,alt_owrv_extended,alt_timeout_deadline,buffered_channel_v2,rendezvous_commit_record,rendezvous_plain}.csp  -> tools/trace/formal/
+  trace/{CSP4CMSIS,FreeRTOS_ring}.scvd  -> trace/ (decode.py finds CSP4CMSIS.scvd at ../../trace relative to itself)
+  LICENSE  -> tools/trace/LICENSE (it covers the files above)
+csp_trace.py reads the models with --models tools/trace/formal (its default, docs/formal, is this project's own model).
