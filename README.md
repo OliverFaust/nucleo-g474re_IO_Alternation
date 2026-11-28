@@ -190,7 +190,7 @@ The tools are in STM32CubeIDE's `plugins/` folder (on Linux, for example `~/st/s
    (gdb) quit
    ```
    `target remote` halts the core: the console stops printing. `print` must show an address `0x2000....` and `<csp_trace_ring>`; `No symbol "csp_trace_ring"` means GDB was started with the Debug ELF. `detach` lets the board run on. `trace_out/ring.bin` must be 65568 bytes.
-4. Stop the GDB server with Ctrl+C, then decode (below).
+4. The GDB server ends by itself after `detach` (if it does not, stop it with Ctrl+C). Then decode (below).
 
 **In STM32CubeIDE** the same is the shared launch configuration **Debug-Trace (attach, dump)** (the file `Debug-Trace (attach, dump).launch` in the project): **Run → Debug Configurations… → STM32 C/C++ Application → Debug-Trace (attach, dump) → Debug**. It uses `Debug-Trace/nucleo-g474re_IO_Alternation.elf`, does not build, download or reset, and halts the core where it is. Then type the `print` and `dump` commands of step 3 in the **Debugger Console**, with an absolute path for the dump (`/home/<you>/trace_out/ring.bin`; GDB does not create folders), and end the session with **Disconnect**. Do not use **Run → Debug As** or the debug button for this: they start a launch that downloads the active configuration and resets the board, and the reset clears the ring.
 
@@ -206,7 +206,7 @@ flashes Debug-Trace, lets it run 10 s, then does the steps of Method 1 (GDB serv
 python3 tools/capture.py --cubeide ~/st/stm32cubeide_2.1.0 --seconds 10
 ```
 
-`--serial SN` chooses the ST-LINK if more than one is connected, `--out DIR` another output folder; `--help` lists everything. Only one debugger can use the ST-LINK: end any STM32CubeIDE debug session first. A serial terminal on the virtual COM port can stay open.
+**Check that the ST-LINK it uses is the NUCLEO's:** `capture.py --flash` writes to whatever board is connected (with several boards, the first one), and an STM32 of another family then simply faults; `trace_out/flash.log` names the board (`Board : NUCLEO-G474RE`, `Device ID : 0x469`). `--serial SN` chooses the ST-LINK if more than one is connected, `--out DIR` another output folder; `--help` lists everything. Only one debugger can use the ST-LINK: end any STM32CubeIDE debug session first. A serial terminal on the virtual COM port can stay open.
 
 ### Decoding (both methods)
 
@@ -242,7 +242,9 @@ Open <https://ui.perfetto.dev> in Chrome and drag `trace_out/trace.json` onto it
 python3 tools/capture.py --seconds 10 --prove
 ```
 
-also runs `tools/trace/csp_trace.py`: it cuts the decoded trace into the parts that the library's own CSP models describe (rendezvous channels, the Alternative), checks that each recorded part is a trace of its model, checks the stable points, and checks that deliberately broken copies of the trace (`--mutate`) are rejected. The models are in `tools/trace/formal/` (CSP4CMSIS's `docs/formal`, not this example's `docs/formal/io_alternation.csp`); the results go to `trace_out/conf/`. If `PROBCLI` names ProB's `probcli`, it then proves these checks with ProB (`csp_trace.py --prove`). By hand:
+also runs `tools/trace/csp_trace.py`: it cuts the decoded trace into the parts that the library's own CSP models describe (rendezvous channels, Alternatives), checks that each recorded part is a trace of its model, checks the stable points, and checks that deliberately broken copies of the trace (`--mutate`) are rejected.
+
+**For this example it checks nothing:** the library's models (CSP4CMSIS `ca2610a`) cover an Alternative with at most three guards, or two rendezvous input guards, and a rendezvous channel only when no Alternative uses it. The Merger's four guards, two of them output guards, match none of them, and so do its four channels: `trace_out/conf/match.txt` lists the 5 parts with the reason (`unmatched: 4 channel guards (the model has up to 3)`, ...), the summary is `0 checks, coverage 0.0 %`, and `--prove` runs ProB 0 times. The tools are here for the programs that the models do cover. This example's own model, `docs/formal/io_alternation.csp` (above), is checked with ProB directly and is not used by `csp_trace.py`. The models are in `tools/trace/formal/` (CSP4CMSIS's `docs/formal`, not this example's `docs/formal/io_alternation.csp`); the results go to `trace_out/conf/`. If `PROBCLI` names ProB's `probcli`, it then proves these checks with ProB (`csp_trace.py --prove`). By hand:
 
 ```bash
 python3 tools/trace/csp_trace.py trace_out/events.csv --stable trace_out/stable.csv --out trace_out/conf --mutate --models tools/trace/formal
@@ -251,7 +253,7 @@ PROBCLI=/path/to/probcli python3 tools/trace/csp_trace.py --prove trace_out/conf
 
 ### What was tested
 
-On this board (NUCLEO-G474RE, on-board ST-LINK), Ubuntu Linux, STM32CubeIDE 2.1.0, Python 3: the Debug-Trace build, Method 1 in a terminal, `capture.py` with `--flash --seconds 10 --prove`, and ProB 1.16.1. **Not tested:** Windows and macOS (`capture.py` is written for them but has not been run there, and `csp_trace.py` uses the Unix-only `resource` module), the STM32CubeIDE launch configuration in the GUI, and other STM32CubeIDE versions.
+On this board (NUCLEO-G474RE, on-board ST-LINK), Ubuntu Linux, STM32CubeIDE 2.1.0, Python 3: the Debug-Trace build, Method 1 in a terminal, and `capture.py --flash --seconds 10 --prove` (with ProB 1.16.1 installed; it ran 0 checks, see above). The trace was cross-checked against the console of the same run: the 128 `AltSelected` instants were the first 128 Merger lines, in the same order and with the same guard indices, and each Generator alternated receive and send. **Not tested:** Windows and macOS (`capture.py` is written for them but has not been run there, and `csp_trace.py` uses the Unix-only `resource` module), the STM32CubeIDE launch configuration in the GUI, and other STM32CubeIDE versions.
 
 ## License and Declaration
 
